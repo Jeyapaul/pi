@@ -13,6 +13,7 @@ import deepseek from "./deepseek.ts";
 import fireworks from "./fireworks.ts";
 import githubCopilot from "./github-copilot.ts";
 import google from "./google.ts";
+import googleAiUltra from "./google-ai-ultra.ts";
 import googleVertex from "./google-vertex.ts";
 import groq from "./groq.ts";
 import huggingface from "./huggingface.ts";
@@ -32,6 +33,7 @@ import openrouter from "./openrouter.ts";
 import qwenTokenPlan from "./qwen-token-plan.ts";
 import qwenTokenPlanCn from "./qwen-token-plan-cn.ts";
 import qwenTokenPlanIndividual from "./qwen-token-plan-individual.ts";
+import qwenTokenPlanIndividualCn from "./qwen-token-plan-individual-cn.ts";
 import radius from "./radius.ts";
 import together from "./together.ts";
 import typesafe from "./typesafe.ts";
@@ -58,6 +60,7 @@ export const PROVIDERS: readonly ProviderDefinition[] = [
 	githubCopilot,
 	googleVertex,
 	google,
+	googleAiUltra,
 	groq,
 	huggingface,
 	kimiCoding,
@@ -75,6 +78,7 @@ export const PROVIDERS: readonly ProviderDefinition[] = [
 	openrouter,
 	qwenTokenPlanCn,
 	qwenTokenPlanIndividual,
+	qwenTokenPlanIndividualCn,
 	qwenTokenPlan,
 	radius,
 	together,

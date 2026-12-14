@@ -1,0 +1,332 @@
+// The keeper (target §7): one connection per machine on the server, made at the first reach, shared by every caller.
+// It connects under a context no caller cancels. A failed connect, also a connector that throws at once, is dropped, so
+// the next reach tries again. A connection is dropped and closed when the machine is deleted, when its kind's data or
+// connector changes, and at the keeper's end.
+//
+// Each composition of `MachineHosts` is compared by identity, in order, inside the batch that made it, so a connector
+// replaced and put back before anyone looked still drops what the replaced one made; another kind's change keeps it.
+//
+// Entries are compared by identity: a connect that resolves for an entry no longer kept closes its connection, and the
+// callers still waiting on it are refused at the drop (after a `forget` the machine is gone, so connecting again would
+// be wrong; one rule for every drop). A caller waits as a waiter it removes when its context is cancelled, so a connect
+// that hangs keeps nothing of the callers that gave up on it. A new `MachineKeep` value is published at each status
+// change, so `machineStatus` follows it through the registry.
+
+import {
+	BACKGROUND_CONTEXT,
+	type ComposeContext,
+	type Context,
+	contribute,
+	type FacetHost,
+	invalid,
+	type KindName,
+	type MessageData,
+	type NativeObserver,
+	type P4Principal,
+	type RegistryTable,
+	type RegistryValue,
+	reportError,
+	type Self,
+	type Static,
+	type Writable,
+} from "@earendil-works/p4/v1";
+import { type FileError, placedFolder, Things } from "@earendil-works/p4/v1/server";
+import {
+	type MachineConnection,
+	MachineConnections,
+	type MachineConnector,
+	type MachineHost,
+	MachineHosts,
+	type MachineKeep,
+	reachMachine,
+} from "./contract.server.ts";
+import type { MachineId, MachineStatus } from "./contract.ts";
+import { messages } from "./messages.ts";
+import { MachineKeeper } from "./own.server.ts";
+import { environmentsPlugin } from "./plugin.ts";
+
+/** Serves the keeper on `host`, `MachineConnections` with it, and holds the keeper for the plugin's life. */
+export function serveKeeper(host: FacetHost<P4Principal>): void {
+	host.serve(MachineConnections, { compose: theKeeper });
+	host.serve(MachineKeeper, (_params, self) => {
+		const keeper = new Keeper(self.registry(MachineHosts), self);
+		self.open(
+			async (context) => {
+				keeper.follow(context);
+				return keeper;
+			},
+			(opened) => opened.close(),
+		);
+		self.contribute(MachineConnections, keeper.published);
+		return {
+			forget: async ({ machine }) => {
+				keeper.forget(machine);
+				return null;
+			},
+			reconnect: async ({ machine }) => {
+				keeper.drop(machine);
+				return null;
+			},
+			// The things layer held per call: a hold kept for the keeper's life would tie its connections to its reloads.
+			home: async ({ workspace, machine }, ctx) =>
+				(await reachMachine(await ctx.get(Things, {}), keeper.published.value, workspace, machine, ctx))?.home ??
+				null,
+			place: async ({ workspace, machine, path }, ctx) => {
+				let at: MachineHost | undefined;
+				try {
+					at = await reachMachine(await ctx.get(Things, {}), keeper.published.value, workspace, machine, ctx);
+				} catch (error) {
+					ctx.abortSignal?.throwIfAborted();
+					const why = error instanceof Error ? error.message : String(error);
+					throw unplaced(path, `the machine can't be reached: ${why}`, messages.message("folderUnreachable"));
+				}
+				if (at === undefined) throw unplaced(path, "isn't there", messages.message("notHere"));
+				const placed = await placedFolder(at.env, path, ctx);
+				if (placed.ok) return placed.value;
+				throw unplaced(path, placed.error.message, messageOf(placed.error, path));
+			},
+		};
+	});
+	contribute(host, environmentsPlugin.id("keeper-held"), (self) => void self.get(MachineKeeper, {}));
+}
+
+/**
+ * `MachineConnections`' value: the keeper's one contribution, or `NO_KEEPER` while it is not live (a reload). The
+ * registry is public, so another plugin's contribution is reported and the first by plugin name kept.
+ */
+function theKeeper(table: RegistryTable<MachineKeep>, { report }: ComposeContext): MachineKeep {
+	const [first, ...more] = table;
+	if (more.length > 0) {
+		report({
+			message: "only the environments plugin's keeper gives this",
+			plugins: table.map(({ plugin }) => plugin),
+		});
+	}
+	return first?.value ?? NO_KEEPER;
+}
+
+/**
+ * The keeper's side while it is not live (the environments plugin reloading): a reach is refused, so its caller tries
+ * again; a status reads `ready`, as the next keeper's does before its first connect.
+ */
+const NO_KEEPER: MachineKeep = {
+	reach: (machine) => Promise.reject(notLive(machine)),
+	status: () => "ready",
+};
+
+/** The refusal of a reach while no keeper is live. */
+function notLive(machine: MachineId): Error {
+	return new Error(`environments: machine ${machine} can't be reached while its keeper restarts`);
+}
+
+/** The connectors by kind, as the keeper reads and follows them. */
+type Connectors = RegistryValue<ReadonlyMap<KindName, MachineConnector>>;
+
+/**
+ * A kept connection: the connector it was made by, its connect, its host once connected, and the callers waiting
+ * until then. Compared by identity.
+ */
+type Entry = {
+	readonly connector: MachineConnector;
+	readonly connection: Promise<MachineConnection>;
+	host: MachineHost | undefined;
+	readonly waiters: Set<Waiter>;
+};
+
+/** A caller waiting for an entry's connect: given the host or refused once, or removed when it leaves. */
+type Waiter = { readonly resolve: (host: MachineHost) => void; readonly reject: (error: unknown) => void };
+
+/** The machines' kept connections and statuses, for one life of the keeper object. */
+class Keeper {
+	readonly #connectors: Connectors;
+	readonly #entries = new Map<MachineId, Entry>();
+	#statuses: ReadonlyMap<MachineId, Static<typeof MachineStatus>> = new Map();
+	#observation: { detach(): void } | undefined;
+	#closed = false;
+	/** What `MachineConnections` gets: a new value at each status change. */
+	readonly published: Writable<MachineKeep>;
+
+	constructor(connectors: Connectors, self: Pick<Self, "writable">) {
+		this.#connectors = connectors;
+		this.published = self.writable(this.#keep());
+	}
+
+	/**
+	 * Follows the connectors for the keeper's life: each composition is applied inside its batch, before any reach
+	 * reads the next (a routine would fold a change undone meanwhile into nothing).
+	 */
+	follow(context: Context): void {
+		const observer: NativeObserver<ReadonlyMap<KindName, MachineConnector>> = {
+			advance: (call) => {
+				if (call.kind === "value") this.#connectorsChanged(call.value);
+			},
+			end: () => {},
+		};
+		this.#observation = this.#connectors.observe(observer, context);
+	}
+
+	/** Machine `machine`'s kept host, connected through `kind`'s connector if none is kept (`MachineKeep.reach`). */
+	async reach(machine: MachineId, kind: KindName, context: Context): Promise<MachineHost | undefined> {
+		// A caller holding this keeper's value past its end (a reload) makes nothing nobody would close.
+		if (this.#closed) throw notLive(machine);
+		const connector = this.#connectors.value.get(kind);
+		if (connector === undefined) return undefined;
+		const entry = this.#entries.get(machine);
+		if (entry === undefined) return this.#connect(machine, connector, context);
+		return entry.host ?? waitFor(entry, context);
+	}
+
+	/**
+	 * Drops machine `machine`'s kept connection: its waiting callers are refused, and it closes once it connected (a
+	 * connect still under way closes when it resolves); its status stays.
+	 */
+	drop(machine: MachineId): void {
+		const entry = this.#entries.get(machine);
+		if (entry === undefined) return;
+		this.#entries.delete(machine);
+		settle(entry, (waiter) => waiter.reject(dropped(machine)));
+		void entry.connection.then(closeConnection, () => {});
+	}
+
+	/** Drops machine `machine`'s connection and forgets its status (the machine was deleted). */
+	forget(machine: MachineId): void {
+		this.drop(machine);
+		if (!this.#statuses.has(machine)) return;
+		const statuses = new Map(this.#statuses);
+		statuses.delete(machine);
+		this.#statuses = statuses;
+		this.#publish();
+	}
+
+	/** The keeper's end: every connection dropped and closed; nothing is kept or published after it. */
+	close(): void {
+		this.#closed = true;
+		this.#observation?.detach();
+		for (const machine of [...this.#entries.keys()]) this.drop(machine);
+	}
+
+	/** Drops every connection whose kind's connector in `connectors` is no longer the one it was made by. */
+	#connectorsChanged(connectors: ReadonlyMap<KindName, MachineConnector>): void {
+		for (const [machine, entry] of this.#entries) {
+			if (connectors.get(entry.connector.kind) !== entry.connector) this.drop(machine);
+		}
+	}
+
+	/**
+	 * Connects machine `machine` through `connector` for every caller: the first, under `context`, waits for its host.
+	 *
+	 */
+	#connect(machine: MachineId, connector: MachineConnector, context: Context): Promise<MachineHost> {
+		const { promise: connection, resolve } = Promise.withResolvers<MachineConnection>();
+		const entry: Entry = { connector, connection, host: undefined, waiters: new Set() };
+		// A connect resolving after its entry was dropped is closed by the drop (`drop`), once; its callers were refused.
+		void connection.then(
+			({ host }) => {
+				if (this.#entries.get(machine) !== entry) return;
+				entry.host = host;
+				this.#setStatus(machine, "ready");
+				settle(entry, (waiter) => waiter.resolve(host));
+			},
+			(error: unknown) => {
+				if (this.#entries.get(machine) !== entry) return;
+				// A failed connect is not kept: the next reach tries again.
+				this.#entries.delete(machine);
+				this.#setStatus(machine, "unavailable");
+				settle(entry, (waiter) => waiter.reject(error));
+			},
+		);
+		// Kept, its first caller waiting, before the connector runs: plugin code it calls may change the connectors at
+		// once, and the drop must find the entry. Shared by every caller after this one: no caller's cancel ends it; a
+		// connector that throws at once fails as one that rejects.
+		this.#entries.set(machine, entry);
+		const waiting = waitFor(entry, context);
+		resolve((async () => connector.connect(machine, BACKGROUND_CONTEXT))());
+		return waiting;
+	}
+
+	#setStatus(machine: MachineId, status: Static<typeof MachineStatus>): void {
+		if (this.#closed || (this.#statuses.get(machine) ?? "ready") === status) return;
+		const statuses = new Map(this.#statuses);
+		if (status === "ready") statuses.delete(machine);
+		else statuses.set(machine, status);
+		this.#statuses = statuses;
+		this.#publish();
+	}
+
+	#publish(): void {
+		if (!this.#closed) this.published.set(this.#keep());
+	}
+
+	/** The keeper's side as `MachineConnections` gives it, with the statuses as they are now. */
+	#keep(): MachineKeep {
+		const statuses = this.#statuses;
+		return {
+			reach: (machine, kind, context) => this.reach(machine, kind, context),
+			status: (machine) => statuses.get(machine) ?? "ready",
+		};
+	}
+}
+
+/**
+ * Waits for `entry`'s host as one of its waiters: rejects with `context`'s abort reason once that is cancelled, removed
+ * from the waiters at once, so the connect going on for the others holds nothing of this caller.
+ */
+function waitFor(entry: Entry, context: Context): Promise<MachineHost> {
+	const signal = context.abortSignal;
+	if (signal?.aborted === true) return Promise.reject(signal.reason);
+	const { promise, resolve, reject } = Promise.withResolvers<MachineHost>();
+	const leave = (): void => {
+		entry.waiters.delete(waiter);
+		reject(signal?.reason);
+	};
+	const waiter: Waiter = {
+		resolve: (host) => {
+			signal?.removeEventListener("abort", leave);
+			resolve(host);
+		},
+		reject: (error) => {
+			signal?.removeEventListener("abort", leave);
+			reject(error);
+		},
+	};
+	entry.waiters.add(waiter);
+	signal?.addEventListener("abort", leave, { once: true });
+	return promise;
+}
+
+/** Settles every caller waiting on `entry` with `outcome`, once: none waits on it after. */
+function settle(entry: Entry, outcome: (waiter: Waiter) => void): void {
+	for (const waiter of entry.waiters) outcome(waiter);
+	entry.waiters.clear();
+}
+
+/** Closes a connection the keeper dropped; a failure to close is reported, nobody awaits it. */
+function closeConnection(connection: MachineConnection): void {
+	try {
+		connection.close();
+	} catch (error) {
+		reportError("environments: closing a machine's connection", error, BACKGROUND_CONTEXT);
+	}
+}
+
+/** The refusal of a caller whose connect was dropped while it waited. */
+function dropped(machine: MachineId): Error {
+	return new Error(`environments: machine ${machine}'s connection was closed while it was made`);
+}
+
+/** The refusal of a folder `path` the machine can't place (`why`: what it answered, `message` in words). */
+function unplaced(path: string, why: string, message: MessageData) {
+	return invalid("args", `environments: the folder ${path} can't be placed: ${why}`, { message });
+}
+
+/** A machine's refusal of a folder in words: the common ones, the rest in the machine's. */
+function messageOf(error: FileError, path: string): MessageData {
+	switch (error.code) {
+		case "not_found":
+			return messages.message("folderMissing", path);
+		case "not_directory":
+			return messages.message("notAFolder", path);
+		default:
+			return messages.message("folderUnreadable", path, error.message);
+	}
+}

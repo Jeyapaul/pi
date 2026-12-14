@@ -4,8 +4,9 @@ import { appendFileSync, mkdirSync, rmSync } from "node:fs";
 import { symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Context, JsonValue } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type {
 	ToolDiagnostic,
 	ToolExecutionApi,
@@ -86,7 +87,9 @@ async function run(
 	context: Context = BACKGROUND_CONTEXT,
 ): Promise<ToolExecutionResult & { streamed: string[]; reported: ToolDiagnostic[] }> {
 	const { api, output, diagnostics } = fakeApi(env);
-	return { ...(await tool.execute(args, api, context)), streamed: output, reported: diagnostics };
+	// The coding tools never park.
+	const result = (await tool.execute(args, api, context)) as ToolExecutionResult;
+	return { ...result, streamed: output, reported: diagnostics };
 }
 
 /** Run a tool expected to throw; returns the error with what it streamed and reported first. */
@@ -318,6 +321,12 @@ describe("durable tools", () => {
 	});
 
 	describe("write", () => {
+		it("names the file it writes as a call's subject, for callers that list their calls", () => {
+			expect(createWriteTool().subject!({ path: "src/a.ts", content: "x".repeat(10_000) })).toEqual({
+				path: "src/a.ts",
+			});
+		});
+
 		it("writes files and creates parent directories", async () => {
 			const env = createEnv();
 			const result = await run(createWriteTool(), { path: "nested/dir/file.txt", content: "hello" }, env);
@@ -348,6 +357,11 @@ describe("durable tools", () => {
 	});
 
 	describe("edit", () => {
+		it("names the file it edits as a call's subject, for callers that list their calls", () => {
+			const edits = [{ oldText: "a".repeat(5000), newText: "b" }];
+			expect(createEditTool().subject!({ path: "src/a.ts", edits })).toEqual({ path: "src/a.ts" });
+		});
+
 		it("applies disjoint edits and returns both diff formats", async () => {
 			const env = createEnv();
 			const original = "alpha\nbeta\ngamma\ndelta\n";
@@ -547,9 +561,10 @@ describe("durable tools", () => {
 	});
 
 	describe("powershell", () => {
-		/** An environment where only the listed programs exist; it records each command and prints `output`. */
+		/** An environment where only the listed programs exist; it records each command and its env, and prints `output`. */
 		function programsEnv(installed: readonly string[], output: string, exitCode = 0) {
 			const commands: (string | readonly string[])[] = [];
+			const envs: (Record<string, string> | undefined)[] = [];
 			class ProgramsEnv extends NodeExecutionEnv {
 				override async exec(
 					command: string | readonly string[],
@@ -557,6 +572,7 @@ describe("durable tools", () => {
 					context: Context,
 				): Promise<Result<ShellExecResult, ExecutionError>> {
 					commands.push(command);
+					envs.push(options?.env);
 					if (typeof command === "string" || !installed.includes(command[0]!)) {
 						return err(new ExecutionError("spawn_error", `spawn ${command[0]} ENOENT`));
 					}
@@ -564,11 +580,11 @@ describe("durable tools", () => {
 					return { ok: true, value: { exitCode } };
 				}
 			}
-			return { env: new ProgramsEnv({ cwd: createTempDir() }), commands };
+			return { env: new ProgramsEnv({ cwd: createTempDir() }), commands, envs };
 		}
 
-		it("runs the command with pwsh as one argument, forcing UTF-8 output", async () => {
-			const { env, commands } = programsEnv(["pwsh"], "héllo\n");
+		it("runs the command with pwsh as one argument, forcing UTF-8 output, telemetry off", async () => {
+			const { env, commands, envs } = programsEnv(["pwsh"], "héllo\n");
 			const result = await run(createPowerShellTool(), { command: "Write-Output 'héllo'" }, env);
 			expect(result.streamed.join("")).toBe("héllo\n");
 			expect(commands).toEqual([
@@ -582,6 +598,18 @@ describe("durable tools", () => {
 					"try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nWrite-Output 'héllo'",
 				],
 			]);
+			expect(envs).toEqual([{ POWERSHELL_TELEMETRY_OPTOUT: "1" }]);
+		});
+
+		it("keeps the telemetry setting prepare chose", async () => {
+			const { env, envs } = programsEnv(["pwsh"], "");
+			const tool = createPowerShellTool({
+				prepare: (execution) => {
+					execution.env = { POWERSHELL_TELEMETRY_OPTOUT: "0", OTHER: "x" };
+				},
+			});
+			await run(tool, { command: "1" }, env);
+			expect(envs).toEqual([{ POWERSHELL_TELEMETRY_OPTOUT: "0", OTHER: "x" }]);
 		});
 
 		it("falls back to Windows PowerShell and reports the last start failure", async () => {

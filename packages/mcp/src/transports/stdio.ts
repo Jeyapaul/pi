@@ -1,17 +1,20 @@
-import { type ChildProcess, spawn } from "node:child_process";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
 import process from "node:process";
 import crossSpawn from "cross-spawn";
-import { type JsonRpcMessage, McpConnectionClosedError, parseJsonRpcMessage } from "../protocol/jsonrpc.ts";
-import { DEFAULT_MAX_MESSAGE_BYTES, type McpTransport, TransportEvents } from "./transport.ts";
+import { type JsonRpcMessage, McpConnectionClosedError } from "../protocol/jsonrpc.ts";
+import { JsonRpcLineReader } from "./lines.ts";
+import { type McpTransport, TransportEvents } from "./transport.ts";
 
-const DEFAULT_MAX_STDERR_BYTES = 64 * 1024;
 const DEFAULT_CLOSE_TIMEOUT_MS = 2_000;
 /** How long a server gets to exit on its own after stdin closes, before it is sent SIGTERM. */
 const STDIN_CLOSE_GRACE_MS = 500;
 const USE_PROCESS_GROUPS = process.platform !== "win32";
 
-/** Process groups of running servers, killed if the host exits without closing them. */
-const liveProcessGroups = new Set<number>();
+/**
+ * Running servers, killed if the host exits without closing them: process group ids, on Windows the
+ * servers' pids.
+ */
+const liveServers = new Set<number>();
 let exitHookInstalled = false;
 
 function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
@@ -43,13 +46,24 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
 function installExitHook(): void {
 	if (exitHookInstalled) return;
 	exitHookInstalled = true;
-	process.once("exit", () => {
-		for (const pid of liveProcessGroups) {
-			try {
-				process.kill(-pid, "SIGTERM");
-			} catch {}
-		}
-	});
+	process.once("exit", killLiveServers);
+}
+
+function killLiveServers(): void {
+	if (liveServers.size === 0) return;
+	if (!USE_PROCESS_GROUPS) {
+		// Exiting kills each server (libuv's job object), after which taskkill /T no longer finds what a
+		// wrapper such as cmd.exe started, so wait for it. windowsHide gives it a console of its own, so a
+		// console close does not end it too.
+		const pidArgs = [...liveServers].flatMap((pid) => ["/PID", String(pid)]);
+		spawnSync("taskkill", ["/F", "/T", ...pidArgs], { stdio: "ignore", timeout: 2_000, windowsHide: true });
+		return;
+	}
+	for (const pid of liveServers) {
+		try {
+			process.kill(-pid, "SIGTERM");
+		} catch {}
+	}
 }
 
 export interface StdioTransportOptions {
@@ -69,14 +83,20 @@ export interface StdioTransportOptions {
 export class StdioTransport extends TransportEvents implements McpTransport {
 	readonly options: Readonly<StdioTransportOptions>;
 	private child: ChildProcess | undefined;
-	private stdoutBuffer = Buffer.alloc(0);
-	private stderrBuffer = Buffer.alloc(0);
+	private readonly lines: JsonRpcLineReader;
 	private started = false;
 	private closed = false;
 
 	constructor(options: StdioTransportOptions) {
 		super();
 		this.options = Object.freeze({ ...options, args: options.args ? [...options.args] : undefined });
+		this.lines = new JsonRpcLineReader({
+			maxMessageBytes: this.options.maxMessageBytes,
+			maxStderrBytes: this.options.maxStderrBytes,
+			onStderr: this.options.onStderr,
+			onMessage: (message) => this.emitMessage(message),
+			onError: (error) => this.emitError(error),
+		});
 	}
 
 	get pid(): number | undefined {
@@ -84,7 +104,7 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 	}
 
 	get stderr(): string {
-		return this.stderrBuffer.toString("utf8");
+		return this.lines.stderr;
 	}
 
 	async start(): Promise<void> {
@@ -102,24 +122,26 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 		});
 		this.child = child;
 		const pid = child.pid;
-		if (USE_PROCESS_GROUPS && pid !== undefined) {
+		if (pid !== undefined) {
 			installExitHook();
-			liveProcessGroups.add(pid);
-			child.once("exit", () => liveProcessGroups.delete(pid));
+			liveServers.add(pid);
+			// A group outlives its leader: children of the server can still hold its pipes, so not on "exit".
+			// taskkill /T reaches nothing through an exited pid, which Windows may also give to another process.
+			child.once(USE_PROCESS_GROUPS ? "close" : "exit", () => liveServers.delete(pid));
 		}
-		child.stdout?.on("data", (chunk: Buffer | string) => this.handleStdout(chunk));
+		child.stdout?.on("data", (chunk: Buffer) => this.lines.readStdout(chunk));
 		child.stdout?.on("error", (error) => this.emitError(error));
 		child.stdin?.on("error", (error) => {
 			if (!this.closed) this.emitError(error);
 		});
-		child.stderr?.on("data", (chunk: Buffer | string) => this.handleStderr(chunk));
+		child.stderr?.on("data", (chunk: Buffer) => this.lines.readStderr(chunk));
 		child.stderr?.on("error", (error) => this.emitError(error));
 		child.on("close", () => {
+			// A server that ended on its own can leave children behind (a wrapper's server, a helper with pipes of
+			// its own); `close()` signals the group only while it knows the child.
+			if (!this.closed && USE_PROCESS_GROUPS) killProcessTree(child, "SIGTERM");
 			this.child = undefined;
-			if (this.stdoutBuffer.toString("utf8").trim()) {
-				this.emitError(new Error("MCP stdio server closed with an incomplete JSON-RPC message"));
-			}
-			this.stdoutBuffer = Buffer.alloc(0);
+			this.lines.end();
 			this.emitClose();
 		});
 
@@ -157,7 +179,9 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			this.emitClose();
 			return;
 		}
-		if (child.exitCode !== null || child.signalCode !== null) {
+		// With process groups, a server that already exited can leave children holding its pipes; the
+		// group cleanup below still has to run for them.
+		if (!USE_PROCESS_GROUPS && (child.exitCode !== null || child.signalCode !== null)) {
 			child.stdin?.end();
 			return;
 		}
@@ -173,44 +197,16 @@ export class StdioTransport extends TransportEvents implements McpTransport {
 			});
 			const grace = Math.min(STDIN_CLOSE_GRACE_MS, closeTimeoutMs);
 			timers.push(setTimeout(() => killProcessTree(child, "SIGTERM"), grace));
-			timers.push(setTimeout(() => killProcessTree(child, "SIGKILL"), grace + closeTimeoutMs));
+			timers.push(
+				setTimeout(() => {
+					killProcessTree(child, "SIGKILL");
+					// A process no kill reaches (another process group; on Windows, the child of a server that
+					// already exited) can hold the pipes open forever, and "close" waits for them.
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+				}, grace + closeTimeoutMs),
+			);
 			child.stdin?.end();
 		});
-	}
-
-	private handleStdout(chunk: Buffer | string): void {
-		this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
-		const maxMessageBytes = this.options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
-		while (true) {
-			const newline = this.stdoutBuffer.indexOf(0x0a);
-			if (newline < 0) {
-				if (this.stdoutBuffer.length > maxMessageBytes) {
-					this.stdoutBuffer = Buffer.alloc(0);
-					this.emitError(new Error(`MCP stdio message exceeds ${maxMessageBytes} bytes`));
-				}
-				return;
-			}
-			const line = this.stdoutBuffer.subarray(0, newline);
-			this.stdoutBuffer = this.stdoutBuffer.subarray(newline + 1);
-			if (line.length > maxMessageBytes) {
-				this.emitError(new Error(`MCP stdio message exceeds ${maxMessageBytes} bytes`));
-				continue;
-			}
-			const text = line.toString("utf8").replace(/\r$/, "");
-			if (!text.trim()) continue;
-			try {
-				this.emitMessage(parseJsonRpcMessage(JSON.parse(text)));
-			} catch (error) {
-				this.emitError(error);
-			}
-		}
-	}
-
-	private handleStderr(chunk: Buffer | string): void {
-		const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-		const maxStderrBytes = this.options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES;
-		this.stderrBuffer = Buffer.concat([this.stderrBuffer, buffer]);
-		if (this.stderrBuffer.length > maxStderrBytes) this.stderrBuffer = this.stderrBuffer.subarray(-maxStderrBytes);
-		this.options.onStderr?.(buffer.toString("utf8"));
 	}
 }

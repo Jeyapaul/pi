@@ -1,0 +1,88 @@
+// The providers plugin's texts people see, the refusals a person can cause among them.
+
+import { formatTime } from "@earendil-works/p4/v1";
+import { providersPlugin } from "./plugin.ts";
+
+/** How `refreshedAt` shows the time: one options object, so Chord keeps one formatter for it per reader's language. */
+const REFRESHED: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
+
+/** The providers plugin's texts, by key. */
+export const messages = providersPlugin.messages({
+	en: {
+		// The plugin's title (its `pluginTitle`: the Plugins page, the add sheet's rows).
+		plugin: "Model providers",
+		modelProviders: "Model providers",
+		modelProvider: "Model provider",
+		tickRead: "See",
+		tickUse: "Use",
+		tickManage: "Manage",
+		/** A text the provider gives as it is (a sign-in method's name: "Anthropic API key"). */
+		providerText: (text: string) => text,
+		// The Settings part.
+		provider: "Provider",
+		status: "Status",
+		signedIn: "Signed in",
+		signedInHow: (how: string) => `Signed in · ${how}`,
+		methodSubscription: "subscription",
+		methodApiKey: "API key",
+		/** A login from an environment variable: the variable it follows. */
+		fromVariable: (variable: string) => `From environment variable ${variable}`,
+		/** `fromVariable` while the server can't follow the variable (its watch failed): a restart follows it again. */
+		fromVariableNotFollowed: (variable: string) =>
+			`From environment variable ${variable} · changes aren't picked up until Pi restarts`,
+		signInAgain: "Sign in again",
+		finishSignIn: "Finish signing in first.",
+		models: "Models",
+		noModels: "No models for this account.",
+		/** A model provider whose models can't be listed now (its provider's module won't load, say). */
+		modelsUnlisted: "Its models can't be listed right now.",
+		/** When the models were last refreshed from their live catalog: the label, the time, or not yet. */
+		modelsRefreshedLabel: "Models last refreshed",
+		refreshedAt: (at: number) => formatTime(at, REFRESHED),
+		notRefreshedYet: "Not yet",
+		refreshModels: "Refresh",
+		refreshFailed: "Couldn't refresh the models. Try again later.",
+		noCatalog: "This provider's models aren't refreshed here.",
+		// The prompt cache settings.
+		promptCache: "Prompt cache",
+		cacheRetention: "Cache retention",
+		retentionShort: "5 minutes",
+		retentionLong: "1 hour",
+		keepWarm: "Keep cache warm",
+		keepWarmHint: "Refreshes a conversation's cache before it expires, while that costs less than writing it again.",
+		// The model picker.
+		model: "Model",
+		/** A model's name as its skeleton's size while the models load; never shown. */
+		modelSkeleton: "Model name",
+		chooseModel: "Choose a model",
+		noModel: "No model chosen",
+		noModelRow: "No model",
+		search: "Search models",
+		noneFound: "No models found.",
+		notAvailable: "Not available here",
+		noProviders: "No models here: a model provider in this workspace or above gives them",
+		noModelsHere: "No models here: a model provider in this place or above gives them.",
+		addProvider: "Add a model provider",
+		/** `noProviders` above a composer's field, and why sending doesn't help. */
+		noModelsNotice: (noProviders: string) => `${noProviders}. Messages get no answer until one does.`,
+		modelGone: (model: string) =>
+			`${model} isn't offered here any more: messages get no answer until another model is chosen.`,
+		thinkingLevel: "Thinking level",
+		thinking: "Thinking",
+		pickedModel: (name: string, provider: string) => `Model: ${name} (${provider})`,
+		pickedLevel: (level: string) => `Thinking level: ${level}`,
+		// The model choice's mention types: their groups in the `@` suggestions, and what a chip is to a screen reader.
+		modelsTitle: "Models",
+		modelMention: "model",
+		thinkingTitle: "Thinking levels",
+		thinkingMention: "thinking level",
+		// Refusals a person can cause.
+		noAttempt: "That attempt to sign in isn't yours, was used, or ran out. Try signing in again.",
+		notInSession: "Nothing of this session is given to you.",
+		modelsUnavailable: "The models here aren't given to you.",
+		notPresent: "You are not in this workspace.",
+		notOffered: "This model is not offered here.",
+		signInFirst: "Sign in to this provider again.",
+		providersLine: "The model providers the sessions here sign in to for models.",
+	},
+});

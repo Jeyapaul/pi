@@ -1,0 +1,180 @@
+// The live tail's rows besides the streaming answer: a queued input, a run ended without an answer, a failed answer.
+
+import { Notice } from "@earendil-works/elanor-react";
+import type { PersonId } from "@earendil-works/p4/v1";
+import { inputAuthor, type SentMention } from "@earendil-works/p4/v1/harness";
+import {
+	type AssistantMessage,
+	CloseIcon,
+	EditIcon,
+	type EntryRecord,
+	useAction,
+	useMe,
+	useMessages,
+} from "@earendil-works/p4/v1/web";
+import { type ComponentProps, use } from "react";
+import { saidValue } from "../chips.tsx";
+import { imagesOf, saidOf, textOf } from "../content.ts";
+import { conversationDraft, useDraftStore } from "../draft.ts";
+import type { QueuedInput } from "../live-store.ts";
+import { useMessageLabels } from "../message-labels.ts";
+import { messages } from "../messages.ts";
+import { SendersContext, SOMEONE, sameAuthor, senderOf } from "../senders.ts";
+import { type TranscriptShared, useLiveSelection, useLiveSlice, useTranscript } from "../transcript-context.ts";
+import { Images } from "./images.tsx";
+import styles from "./rows.module.css";
+import { type MessageAction, UserMessage } from "./user-row.tsx";
+
+/**
+ * Queued input `item`, while it is queued, by its sender: faded, no time; the last of a run queued the same way by one
+ * sender carries the run's note (steer or follow-up). The reader's own, with Send, has Edit and Cancel (`OwnQueued`).
+ */
+export function QueuedRow({ item }: { readonly item: number }) {
+	const labels = useMessageLabels();
+	const senders = use(SendersContext);
+	const { withdraw } = useTranscript();
+	const me = useMe();
+	// Its own input and whether it shares the next one's note, each selected: another input queued or taken back
+	// renders this row only when that changes what it shows.
+	const queued = useLiveSelection("queued", (inputs) => shownInput(inputs, item));
+	const shared = useLiveSelection("queued", (inputs) => sharesNext(inputs, item));
+	if (queued === undefined) return null;
+	const { author, content, mentions } = saidOf(queued.entry, queued.content);
+	const message = {
+		// An entry of another plugin's kind (no harness author): "Someone", as once committed; no entry at all is a
+		// plain input, placed as Durable's own `pi.user`.
+		sender: queued.entry !== undefined && author === undefined ? SOMEONE : senderOf(author, senders),
+		text: textOf(content),
+		mentions,
+		images: <Images images={imagesOf(content)} />,
+		pending: true,
+		footer: shared ? undefined : labels.queued(queued.mode),
+	};
+	if (message.sender.kind !== "reader" || withdraw === undefined || me?.kind !== "person")
+		return <UserMessage {...message} />;
+	return <OwnQueued message={message} item={item} person={me.person} withdraw={withdraw} />;
+}
+
+/** A queued input as the transcript shows it: a steer or a follow-up (a write is drawn once committed). */
+type ShownInput = QueuedInput & { readonly mode: "steer" | "followUp" };
+
+/** Whether `input` is shown queued. */
+function isShown(input: QueuedInput): input is ShownInput {
+	return input.mode !== "write";
+}
+
+/** Queued input `item` among `inputs`, while it is shown: the inbox's own object, kept while unchanged. */
+function shownInput(inputs: readonly QueuedInput[], item: number): ShownInput | undefined {
+	const input = inputs.find((each) => each.id === item);
+	return input !== undefined && isShown(input) ? input : undefined;
+}
+
+/** Whether shown input `item` is followed by one queued the same way by the same sender (which carries the note). */
+function sharesNext(inputs: readonly QueuedInput[], item: number): boolean {
+	const shown = inputs.filter(isShown);
+	const at = shown.findIndex((input) => input.id === item);
+	const queued = shown[at];
+	const next = shown[at + 1];
+	if (queued === undefined || next === undefined || next.mode !== queued.mode) return false;
+	return sameAuthor(saidOf(queued.entry, queued.content).author, inputAuthor(next.entry));
+}
+
+/**
+ * The reader's own queued message `item` with Edit and Cancel, each taking it back through the feed's `withdraw`
+ * (only its sender may): Edit puts its words and mentions back into the composer's draft, before what is written
+ * there, and the focus in the field; Cancel drops it. Taken back, it leaves the queue (the view). One the run took
+ * meanwhile, or a Stop withdrew, is `gone`: nothing changes, and the composer says so above the field, as it says why
+ * a withdrawal failed.
+ */
+function OwnQueued(props: {
+	readonly message: Omit<ComponentProps<typeof UserMessage>, "actions">;
+	readonly item: number;
+	readonly person: PersonId;
+	readonly withdraw: NonNullable<TranscriptShared["withdraw"]>;
+}) {
+	const { t } = useMessages(messages);
+	const action = useAction();
+	const { session, conversation } = useTranscript();
+	const draft = useDraftStore(props.person, conversationDraft(session, conversation));
+	const { message, item, withdraw } = props;
+	const takeBack = async (kind: "edit" | "cancel") => {
+		const result = await action.run((ctx) => withdraw(item, ctx));
+		// Busy: the take-back pressed before is still out (its buttons show it), and its outcome is what counts.
+		if (result.kind === "busy") return;
+		if (result.kind === "failed") draft.failed(result.error);
+		else if (result.value === "gone") draft.failed(t("queuedGone"));
+		else if (kind === "edit") draft.takenBack(saidValue(message.text, message.mentions ?? NO_MENTIONS));
+	};
+	const taking = action.pending;
+	const actions: readonly MessageAction[] = [
+		{
+			key: "edit",
+			label: t("editQueued"),
+			icon: <EditIcon />,
+			disabled: taking,
+			onPress: () => void takeBack("edit"),
+		},
+		{
+			key: "cancel",
+			label: t("cancelQueued"),
+			icon: <CloseIcon />,
+			disabled: taking,
+			onPress: () => void takeBack("cancel"),
+		},
+	];
+	return <UserMessage {...message} actions={actions} />;
+}
+
+const NO_MENTIONS: readonly SentMention[] = [];
+
+/**
+ * The newest run that ended without an answer, with its reason; one that ended for want of a model offers Pick a model
+ * where the transcript can open the composer's picker (`pickModel`). Nothing switches the model by itself.
+ */
+export function RunFailedRow() {
+	const { t } = useMessages(messages);
+	const failure = useLiveSlice("failure");
+	const { pickModel } = useTranscript();
+	if (failure === undefined) return null;
+	const pick =
+		failure.reason === "no_model" && pickModel !== undefined
+			? { label: t("pickModel"), onPress: pickModel }
+			: undefined;
+	return <FailureNotice action={pick} detail={failure.detail ?? failure.reason} text={t("runFailed")} />;
+}
+
+/** An answer that failed: its error. */
+export function FailedRow({ entry }: { readonly entry: EntryRecord }) {
+	const { t } = useMessages(messages);
+	const message = entry.model![0] as AssistantMessage;
+	return <FailureNotice action={undefined} detail={message.errorMessage} text={t("answerFailed")} />;
+}
+
+/**
+ * A row's failure: negative, its detail shown below it, and the way out when there is one (`action`). Never live: rows
+ * mount and unmount as the reader scrolls, and each would be announced again.
+ */
+function FailureNotice({
+	text,
+	detail,
+	action,
+}: {
+	readonly text: string;
+	readonly detail: string | undefined;
+	readonly action: { readonly label: string; readonly onPress: () => void } | undefined;
+}) {
+	return (
+		<Notice.Root className={styles.failure} data-notice="negative" defaultOpen live={false} semantic="negative">
+			<Notice.Icon />
+			<Notice.Title>{text}</Notice.Title>
+			{action === undefined ? null : (
+				<Notice.Actions>
+					<Notice.Action data-notice-action="" onClick={action.onPress}>
+						{action.label}
+					</Notice.Action>
+				</Notice.Actions>
+			)}
+			{detail === undefined ? null : <Notice.Detail>{detail}</Notice.Detail>}
+		</Notice.Root>
+	);
+}

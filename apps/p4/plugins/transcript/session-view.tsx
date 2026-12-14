@@ -1,0 +1,132 @@
+// The session's own view (`pi.transcript.session`, target §21): the main conversation's transcript and composer.
+// It opens where no app draws the session; the coding app draws its own frame from the same parts, with the plugins'
+// `SessionParts`, which this view doesn't show. What shows a session marks it read, never the transcript: the view
+// writes the reader's `ReadAt` with the newest answer its transcript reports shown, as target §20's frame does.
+
+import { Notice } from "@earendil-works/elanor-react";
+import { checkValue, sessionOf } from "@earendil-works/p4/v1";
+import { ConversationKey } from "@earendil-works/p4/v1/harness";
+import { AgentConversation } from "@earendil-works/p4/v1/sessions";
+import {
+	ErrorLine,
+	NotAvailable,
+	type RouteShape,
+	useHeld,
+	type ViewRoute,
+	type WorkspaceViewProps,
+} from "@earendil-works/p4/v1/web";
+import { SessionLocation, useMainConversation } from "@earendil-works/p4/v1/web/sessions";
+import { SubagentsBar, SubagentTitle } from "@earendil-works/p4/v1/web/subagents";
+import { useLayoutEffect, useMemo, useRef } from "react";
+import {
+	AttachDrop,
+	type OpenConversation,
+	OpenConversationProvider,
+	SessionComposer,
+	type SessionComposerHandle,
+	Transcript,
+} from "./contract.web.ts";
+import { useMarkRead } from "./mark-read.ts";
+import styles from "./session-view.module.css";
+
+/** A hold reading no member. */
+const NO_READ = [] as const;
+
+/**
+ * A session's own view: its main conversation and the composer. Its host keys it by the session, so what it keeps for
+ * one (the newest answer reported, a write's refusal) never shows for another.
+ */
+export function SessionScreen({ workspace, route }: WorkspaceViewProps<readonly [], ConversationKey | undefined>) {
+	// The view of the session workspace kind: its workspace is a session.
+	const session = sessionOf(workspace);
+	const composer = useRef<SessionComposerHandle>(null);
+	// The session's main conversation (A's `main`; the transcript loads until A answers it): a switch of the session's
+	// tree moves it, and the view draws the new one.
+	const mainHold = useMainConversation(session);
+	const main = mainHold.kind === "ready" ? mainHold.main : undefined;
+	// The conversation shown: the subagent's the piece names, else the main one.
+	const shown = route.value ?? main;
+	const subagent = shown !== undefined && shown !== main;
+	// The same object the transcript and the composer hold (`useHeld`): Send gives the composer, so the Quote.
+	const feed = useHeld(AgentConversation, shown === undefined ? undefined : { session, conversation: shown }, NO_READ);
+	const writes = feed.kind === "ready" && feed.held.can.send !== undefined;
+	const { onShown, error } = useMarkRead(session);
+	const open = useConversationOpener(route, main);
+	return (
+		<OpenConversationProvider value={open}>
+			<AttachDrop to={composer}>
+				<div className={styles.view} data-transcript-session={session}>
+					{error === undefined ? null : (
+						<Notice.Root data-notice="warning" semantic="warning">
+							<Notice.Icon />
+							<Notice.Title>{error}</Notice.Title>
+						</Notice.Root>
+					)}
+					{/* The session's agent thing refused or failed: no main conversation to show, said so. */}
+					{route.value === undefined && mainHold.kind === "failed" ? <ErrorLine text={mainHold.error} /> : null}
+					{route.value === undefined && mainHold.kind === "unavailable" ? <NotAvailable /> : null}
+					{subagent ? (
+						<div className={styles.subagent} data-transcript-subagent={shown}>
+							<SubagentTitle conversation={shown} session={session} />
+							<SessionLocation conversation={shown} session={session} />
+						</div>
+					) : null}
+					<Transcript
+						conversation={shown}
+						session={session}
+						// The session's read mark follows its main conversation's answers, never a subagent's.
+						onShown={subagent ? undefined : onShown}
+						onQuote={writes ? (quote) => composer.current?.quote(quote) : undefined}
+						onPickModel={writes ? () => composer.current?.pickModel() : undefined}
+					/>
+					{main !== undefined && !subagent ? <SubagentsBar session={session} /> : null}
+					{/* Whichever composer `Components` has, only for a reader who may write: a swapped one gates nothing itself.
+				Keyed by its conversation: what one composer showed (a pick, a refusal) never shows in another's. */}
+					{writes && shown !== undefined ? (
+						<SessionComposer conversation={shown} key={shown} ref={composer} session={session} />
+					) : null}
+				</div>
+			</AttachDrop>
+		</OpenConversationProvider>
+	);
+}
+
+/** The piece's segment before a subagent's conversation. */
+const CONVERSATION_SEGMENT = "~c";
+
+/** The view's piece: none for the main conversation, `~c/<conversation>` for a subagent's. */
+export const sessionRoute: RouteShape<ConversationKey | undefined> = {
+	parse: (segments) => {
+		if (segments.length === 0) return { value: undefined, inner: [] };
+		const [first, key, ...inner] = segments;
+		// A conversation's key, checked: the address is a trust boundary.
+		if (first !== CONVERSATION_SEGMENT || key === undefined || checkValue(ConversationKey, key) !== undefined)
+			return undefined;
+		return { value: key as ConversationKey, inner };
+	},
+	format: (value) => (value === undefined ? [] : [CONVERSATION_SEGMENT, value]),
+};
+
+/**
+ * The view's conversation opener (see the file's head): a subagent's is a step to its piece, the main conversation's
+ * a step back (`replace`, which the history owner turns into a Back when the entry below is the main one's).
+ */
+function useConversationOpener(
+	route: ViewRoute<ConversationKey | undefined>,
+	main: ConversationKey | undefined,
+): OpenConversation {
+	// Read when a conversation opens; written after each commit (a render React drops never reaches it).
+	const latest = useRef({ route, main });
+	useLayoutEffect(() => {
+		latest.current = { route, main };
+	});
+	return useMemo<OpenConversation>(
+		() => (conversation) => {
+			const { route: now, main: mainNow } = latest.current;
+			if (conversation === mainNow) {
+				if (now.value !== undefined) now.replace(undefined);
+			} else if (conversation !== now.value) now.go(conversation);
+		},
+		[],
+	);
+}

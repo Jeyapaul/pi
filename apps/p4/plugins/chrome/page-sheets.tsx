@@ -1,0 +1,139 @@
+// The phone's sheets (target §21 "The chrome", phone): the account sheet, the apps sheet and the View sheet.
+// No entry is in two sheets the same bar opens. Each opens through `useSheet`, so Back closes it first; a pick
+// navigates, the new page taking the sheet's entry.
+
+import { SideNavigation, Text } from "@earendil-works/elanor-react";
+import type { PluginsStatus } from "@earendil-works/p4/v1/control";
+import {
+	type Action,
+	Apps,
+	CheckIcon,
+	ChoiceRow,
+	ErrorLine,
+	homePath,
+	LogoutIcon,
+	PersonIcon,
+	PiMark,
+	RowList,
+	type Sheet,
+	SheetFrame,
+	useAction,
+	useLinkHref,
+	useMe,
+	useMessages,
+	useMessageText,
+	useRegistry,
+} from "@earendil-works/p4/v1/web";
+import type { PageShown } from "@earendil-works/p4/v1/web/kit";
+import { ConnectionStatus } from "./connection.tsx";
+import { messages } from "./messages.ts";
+import styles from "./page-sheets.module.css";
+import { PluginsChip } from "./plugins-chip.tsx";
+import { signingOut } from "./sign-out.ts";
+import { useSwitcherEntries } from "./switcher.ts";
+
+/**
+ * The apps sheet (the corner button's, on a phone, where no π is drawn): Home, the app switcher's apps, the drawing one
+ * ✓, then the account's rows.
+ */
+export function AppsSheet({ sheet, page }: { readonly sheet: Sheet; readonly page: PageShown }) {
+	const { t } = useMessages(messages);
+	const entries = useSwitcherEntries(page, useRegistry(Apps));
+	const text = useMessageText();
+	const linkHref = useLinkHref();
+	const action = useAction();
+	const drawing = page.kind === "app" ? page.app.id : undefined;
+	return (
+		<SheetFrame onClose={() => sheet.close()} title={t("menu")}>
+			<div className={styles.groups} data-apps-sheet="">
+				<section className={styles.group}>
+					<Text className={styles.label}>{t("apps")}</Text>
+					<RowList>
+						<ChoiceRow
+							data={{ "data-switcher-home": "" }}
+							href={linkHref(homePath([]))}
+							Icon={HomeMark}
+							name={t("home")}
+						/>
+						{entries.map((entry) => (
+							<ChoiceRow
+								current={entry.app.id === drawing}
+								data={{ "data-switcher-app": entry.app.id }}
+								end={entry.app.id === drawing ? <CheckIcon /> : undefined}
+								href={entry.href}
+								Icon={entry.app.icon}
+								key={entry.app.id}
+								name={text(entry.app.title)}
+							/>
+						))}
+					</RowList>
+				</section>
+				<AccountRows action={action} />
+				<ErrorLine text={action.error} />
+			</div>
+		</SheetFrame>
+	);
+}
+
+/** Home's icon in a row: the Pi mark at an icon's size. */
+function HomeMark() {
+	return <PiMark size={20} />;
+}
+
+/**
+ * The account sheet (the phone's account button, an app's own 👤): who is signed in as its title; the Plugins
+ * chip and the connection when there is something to say; their own page and Sign out; a failure
+ * under them (the page stays signed in, Sign out offered again).
+ */
+export function AccountSheet({ sheet, chip }: { readonly sheet: Sheet; readonly chip: PluginsStatus }) {
+	const { t } = useMessages(messages);
+	const me = useMe();
+	const action = useAction();
+	return (
+		<SheetFrame onClose={() => sheet.close()} title={me?.kind === "person" ? me.name : t("account")}>
+			<div className={styles.groups} data-account-sheet="">
+				<div className={styles.status}>
+					{chip.kind === "none" ? null : <PluginsChip compact={false} state={chip} />}
+					<ConnectionStatus narrow />
+				</div>
+				<AccountRows action={action} />
+				<ErrorLine text={action.error} />
+			</div>
+		</SheetFrame>
+	);
+}
+
+/** The account's rows: the person's own page and Sign out (only what is about the person). */
+function AccountRows({ action }: { readonly action: Action }) {
+	const { t } = useMessages(messages);
+	const linkHref = useLinkHref();
+	return (
+		<section className={styles.group}>
+			<RowList>
+				<ChoiceRow data={{ "data-account-me": "" }} href={linkHref("/me")} Icon={PersonIcon} name={t("me")} />
+				<ChoiceRow
+					data={{ "data-account-sign-out": "" }}
+					disabled={action.pending}
+					Icon={LogoutIcon}
+					name={t("signOut")}
+					onChoose={() => action.run(signingOut)}
+				/>
+			</RowList>
+		</section>
+	);
+}
+
+/** The View sheet: "This tab", an element `TopBarSlot`s portal into while the sheet is open, given to `onSlot`. */
+export function ViewSheet(props: { readonly sheet: Sheet; readonly onSlot: (element: HTMLElement | null) => void }) {
+	const { t } = useMessages(messages);
+	return (
+		<SheetFrame onClose={() => props.sheet.close()} title={t("view")}>
+			<SideNavigation.Root className={styles.list} data-view-sheet="">
+				<SideNavigation.Group>
+					<SideNavigation.GroupLabel>{t("thisTab")}</SideNavigation.GroupLabel>
+					<div ref={props.onSlot} />
+				</SideNavigation.Group>
+			</SideNavigation.Root>
+		</SheetFrame>
+	);
+}

@@ -1,0 +1,53 @@
+// `AppTiles`: the app switcher's entries as a grid of tiles, for a launcher and for `AppCannotShow`'s ways on.
+// The app drawing the page has no tile (a launcher doesn't launch itself). It draws the page the chrome's frame draws
+// (`ShownPage`), so while the next address loads a kept app's tiles keep its path. Everything it reads is a page-wide
+// hold, so it fetches nothing of its own.
+
+import { Card, Grid, Text } from "@earendil-works/elanor-react";
+import { Apps, useMessageText, useRegistry } from "@earendil-works/p4/v1/web";
+import type { PageShown } from "@earendil-works/p4/v1/web/kit";
+import { useContext } from "react";
+import styles from "./app-tiles.module.css";
+import { ShownPage } from "./shown-page.ts";
+import { type SwitcherEntry, useSwitcherEntries } from "./switcher.ts";
+
+/** The tiles of the switcher of the page the frame draws (see the file's head). */
+export function AppTilesPart() {
+	const page = useContext(ShownPage);
+	return page === undefined ? null : <Tiles page={page} />;
+}
+
+/** The tiles of `page`'s switcher, but for the app drawing it. */
+function Tiles({ page }: { readonly page: PageShown }) {
+	const drawing = page.kind === "app" ? page.app.id : undefined;
+	const entries = useSwitcherEntries(page, useRegistry(Apps)).filter((entry) => entry.app.id !== drawing);
+	return (
+		<Grid.Root data-app-tiles="">
+			{entries.map((entry) => (
+				<Grid.Item key={entry.app.id} span={{ base: 6, xSmall: 4, small: 3, large: 2 }}>
+					<Tile entry={entry} href={entry.href} />
+				</Grid.Item>
+			))}
+		</Grid.Root>
+	);
+}
+
+/** One tile: the app's icon and title; a link at `href` (its entry's). */
+function Tile({ entry, href }: { readonly entry: SwitcherEntry; readonly href: string }) {
+	const text = useMessageText();
+	const { icon: Icon } = entry.app;
+	return (
+		<Card
+			data-app-tile={entry.app.id}
+			// biome-ignore lint/a11y/useAnchorContent: Elanor's Card renders its children (the icon, the title) inside it.
+			render={<a href={href} />}
+		>
+			<span aria-hidden className={styles.icon}>
+				<Icon />
+			</span>
+			<Text className={styles.title} render={<span />}>
+				{text(entry.app.title)}
+			</Text>
+		</Card>
+	);
+}

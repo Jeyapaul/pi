@@ -1,0 +1,70 @@
+// The folder picker (`LocationPicker`, `/v1/web/sessions`): where a session works, as its words, a press opening its
+// choices in the one picker frame (`PickerShell`). Read-only without `onChange`: the words alone.
+
+import { Button } from "@earendil-works/elanor-react";
+import {
+	ChevronRightIcon,
+	ComputerIcon,
+	KeyboardArrowDownIcon,
+	PickerShell,
+	useMessages,
+} from "@earendil-works/p4/v1/web";
+import type { LocationPickerProps } from "./contract.web.ts";
+import styles from "./location-picker.module.css";
+import { LocationChoices } from "./location-sheet.tsx";
+import { LocationWords } from "./location-words.tsx";
+import { messages } from "./messages.ts";
+
+/** The picker (see the file's head). */
+export function LocationPickerView({ workspace, value, onChange, empty, look }: LocationPickerProps) {
+	const { t } = useMessages(messages);
+	const words = <LocationWords empty={empty} look={look} value={value} workspace={workspace} />;
+	if (onChange === undefined)
+		return (
+			<span className={styles.read} data-sessions-location-words="">
+				{words}
+			</span>
+		);
+	const trigger =
+		look === "line" ? (
+			<button className={styles.line} data-sessions-location="" type="button">
+				{words}
+			</button>
+		) : look === "pill" ? (
+			<Button
+				className={styles.pill}
+				data-sessions-location=""
+				density="compact"
+				hierarchy="tertiary"
+				iconEnd={<KeyboardArrowDownIcon />}
+				iconStart={<ComputerIcon />}
+			>
+				<span className={styles.words}>{words}</span>
+			</Button>
+		) : (
+			<button className={styles.row} data-sessions-location="" type="button">
+				<span className={styles.words}>{words}</span>
+				<ChevronRightIcon className={styles.chevron} />
+			</button>
+		);
+	return (
+		<PickerShell
+			align={look === "row" ? "end" : "start"}
+			data={{ "data-sessions-location-popup": "" }}
+			title={t("whereItWorks")}
+			trigger={trigger}
+		>
+			{(close) => (
+				<LocationChoices
+					nullIsHome={empty === undefined}
+					onPick={(location) => {
+						onChange(location);
+						close();
+					}}
+					value={value}
+					workspace={workspace}
+				/>
+			)}
+		</PickerShell>
+	);
+}

@@ -1,0 +1,21 @@
+// The answer writer's worker facet: `TranscriptAnswer`, appending a finished answer, a run's step, a finished tool
+// call, an input by an author, a run started or ended, a script calling `open` step by step, or a script's call whose
+// output streams and goes as it ends (or that waits), through the session's open harness as Durable would
+// (`writes.ts`).
+
+import { type Context, defineFacet, until } from "@earendil-works/p4/v1";
+import { SessionHarness } from "@earendil-works/p4/v1/worker/harness";
+import { ADMIT, TranscriptAnswer } from "./contract.ts";
+import { answerWrites } from "./writes.ts";
+
+export default defineFacet((host) => {
+	host.serve(
+		TranscriptAnswer,
+		(_params, _principal, _admitted, self) => {
+			const harness = self.registry(SessionHarness);
+			const open = async (ctx: Context) => (await until(harness, (value) => value !== undefined, ctx))!;
+			return answerWrites(async (ctx) => (await open(ctx)).durable);
+		},
+		ADMIT,
+	);
+});

@@ -1,0 +1,130 @@
+// The model picker's list: the models grouped by model provider, or ranked by how well each matches while searching.
+// A group is headed by its provider's own name (its row's `name`: "Personal Radius" and "Radius" apart, though both
+// are Radius). The words and the match are the server's `SessionModels.list` rule (`search.ts`), folded once per change
+// of the rows. Plain TypeScript, so tests import it.
+
+import type { ModelInfo, ProviderId, ProviderRows } from "./contract.ts";
+import { matches, providerWords, searchWords, startsOne } from "./search.ts";
+
+/**
+ * A model the picker lists: its model provider (the thing), the provider's name as people know it (`providerLabel`, its
+ * row's `name`), the model, its name's and id's words as `searchWords` folds them, and `key`, the provider and the
+ * model's id (its React key: two providers may offer one model id). One object for as long as the model's row (the
+ * list keeps an unchanged model's) and its provider's name stay (`listedProviders`' `before`), so a memoized row
+ * renders only for its own change.
+ */
+export type ListedModel = {
+	readonly key: string;
+	readonly provider: ProviderId;
+	readonly providerLabel: string;
+	readonly info: ModelInfo;
+	readonly nameWords: readonly string[];
+	readonly idWords: readonly string[];
+};
+
+/**
+ * One model provider's models as the picker lists them, by name, headed by its name as people know it
+ * (`providerLabel`), with its names' folded words (its own and its pi-ai provider's).
+ */
+export type ModelGroup = {
+	readonly provider: ProviderId;
+	readonly providerLabel: string;
+	readonly providerWords: readonly string[];
+	readonly models: readonly ListedModel[];
+};
+
+/**
+ * The providers of `rows` (nearest last, as the hooks answer them) as the picker lists them, in the rows' order: each
+ * model's and provider's words folded once per change of the rows, never per keystroke; a provider offering no model
+ * left out. A model listed in `before` (the listing of the rows before) with the same provider name and the same row
+ * (the provider's list keeps an unchanged model's row) keeps its object there.
+ */
+export function listedProviders(
+	rows: readonly ProviderRows[],
+	before: readonly ModelGroup[] = NO_GROUPS,
+): readonly ModelGroup[] {
+	const kept = new Map<string, ListedModel>();
+	for (const group of before) for (const listed of group.models) kept.set(listed.key, listed);
+	const groups: ModelGroup[] = [];
+	for (const row of rows) {
+		if (row.models.length === 0) continue;
+		const { provider, name: providerLabel } = row;
+		const models = row.models
+			.slice()
+			.sort(byName)
+			.map((info): ListedModel => {
+				// A provider id holds no line break: the key names one provider's one model.
+				const key = `${provider}\n${info.model}`;
+				const last = kept.get(key);
+				if (last !== undefined && last.providerLabel === providerLabel && last.info === info) return last;
+				return {
+					key,
+					provider,
+					providerLabel,
+					info,
+					nameWords: searchWords(info.name),
+					idWords: searchWords(info.model),
+				};
+			});
+		groups.push({ provider, providerLabel, providerWords: providerWords(row), models });
+	}
+	return groups;
+}
+
+/** No listing before: every model listed anew. */
+const NO_GROUPS: readonly ModelGroup[] = [];
+
+/** By name, the model's id breaking ties. */
+export function byName(a: ModelInfo, b: ModelInfo): number {
+	return a.name.localeCompare(b.name) || a.model.localeCompare(b.model);
+}
+
+/**
+ * The groups before anything is typed, in the list's order: the provider in use first, then by when one of their models
+ * was last chosen (the most recent first), then those never chosen here nearest first (`listed` comes nearest last).
+ */
+export function groupedModels(
+	listed: readonly ModelGroup[],
+	recent: ReadonlyMap<ProviderId, number>,
+	current: ProviderId | undefined,
+): readonly ModelGroup[] {
+	const used = (group: ModelGroup): number =>
+		group.provider === current ? Number.POSITIVE_INFINITY : (recent.get(group.provider) ?? Number.NEGATIVE_INFINITY);
+	// Nearest first, then a stable sort by use keeps that order among the unused.
+	return listed
+		.slice()
+		.reverse()
+		.sort((a, b) => {
+			const [x, y] = [used(a), used(b)];
+			return x === y ? 0 : y > x ? 1 : -1;
+		});
+}
+
+/**
+ * The models of `groups` that match the words `typed` (folded by `searchWords`), best first: every word typed starts a
+ * word of the model's name, id or provider (`search.ts`'s `matches`: "opus 4" finds "Claude Opus 4.1"; letters are not
+ * matched apart from their words). Best: the name starting with what is typed, word by word; then every word typed
+ * starting a word of the name; then one starting the provider's name; then the rest (by the id). Among equal matches,
+ * the groups' order, then the name: the order the groups are walked in, so each rank is a list kept in that order.
+ */
+export function rankedModels(groups: readonly ModelGroup[], typed: readonly string[]): readonly ListedModel[] {
+	const lastTyped = typed.length - 1;
+	// Word by word, the last typed word a prefix: "claude-opus" and "opus  4" rank as "claude opus" and "opus 4" do.
+	const nameStarts = (name: readonly string[]): boolean =>
+		typed.every((word, at) => (at === lastTyped ? name[at]?.startsWith(word) : name[at] === word));
+	const ranks: [ListedModel[], ListedModel[], ListedModel[], ListedModel[]] = [[], [], [], []];
+	for (const group of groups) {
+		for (const model of group.models) {
+			if (!matches(typed, group.providerWords, model.nameWords, model.idWords)) continue;
+			const rank = nameStarts(model.nameWords)
+				? 0
+				: typed.every((word) => startsOne(word, model.nameWords))
+					? 1
+					: typed.some((word) => startsOne(word, group.providerWords))
+						? 2
+						: 3;
+			ranks[rank].push(model);
+		}
+	}
+	return ranks.flat();
+}

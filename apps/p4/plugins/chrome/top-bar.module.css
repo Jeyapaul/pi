@@ -1,0 +1,7 @@
+/* The chrome's own items in the title bar (top-bar.tsx, phone-bar.tsx): a phone's touch target, 48 px (Elanor's
+ * x-large size, 3rem), the icon button drawn at its own size inside it. Elanor's tokens only. */
+
+.touch {
+	block-size: var(--semantic-dimension-size-x-large);
+	inline-size: var(--semantic-dimension-size-x-large);
+}

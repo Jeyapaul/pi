@@ -1,0 +1,80 @@
+// German catalog for pi.providers.
+
+import { formatTime, type MessagesOf, type Translation } from "@earendil-works/p4/v1";
+import type { messages } from "@earendil-works/p4/v1/providers";
+
+/** How `refreshedAt` shows the time. */
+const REFRESHED: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
+
+export const catalog = {
+	namespace: "pi.providers",
+	locale: "de",
+	messages: {
+		plugin: "Modellanbieter",
+		modelProviders: "Modellanbieter",
+		modelProvider: "Modellanbieter",
+		tickRead: "Ansehen",
+		tickUse: "Verwenden",
+		tickManage: "Verwalten",
+		providerText: (value: string) => value,
+		provider: "Anbieter",
+		status: "Status",
+		signedIn: "Angemeldet",
+		signedInHow: (how: string) => `Angemeldet · ${how}`,
+		methodSubscription: "Abonnement",
+		methodApiKey: "API-Schlüssel",
+		fromVariable: (variable: string) => `Aus Umgebungsvariable ${variable}`,
+		fromVariableNotFollowed: (variable: string) =>
+			`Aus Umgebungsvariable ${variable} · Änderungen werden erst nach einem Neustart von Pi übernommen`,
+		signInAgain: "Erneut anmelden",
+		finishSignIn: "Schließe zuerst die Anmeldung ab.",
+		models: "Modelle",
+		noModels: "Keine Modelle für dieses Konto.",
+		modelsUnlisted: "Die Modelle lassen sich gerade nicht auflisten.",
+		modelsRefreshedLabel: "Modelle zuletzt aktualisiert",
+		refreshedAt: (at: number) => formatTime(at, REFRESHED),
+		notRefreshedYet: "Noch nicht",
+		refreshModels: "Aktualisieren",
+		refreshFailed: "Die Modelle konnten nicht aktualisiert werden. Versuche es später noch einmal.",
+		noCatalog: "Die Modelle dieses Anbieters werden hier nicht aktualisiert.",
+		promptCache: "Prompt-Cache",
+		cacheRetention: "Cache-Dauer",
+		retentionShort: "5 Minuten",
+		retentionLong: "1 Stunde",
+		keepWarm: "Cache warm halten",
+		keepWarmHint:
+			"Frischt den Cache einer Unterhaltung auf, bevor er abläuft, solange das weniger kostet, als ihn neu zu schreiben.",
+		model: "Modell",
+		modelSkeleton: "Modellname",
+		chooseModel: "Modell auswählen",
+		noModel: "Kein Modell ausgewählt",
+		noModelRow: "Kein Modell",
+		search: "Modelle suchen",
+		noneFound: "Keine Modelle gefunden.",
+		notAvailable: "Hier nicht verfügbar",
+		noProviders:
+			"Hier gibt es keine Modelle: Ein Modellanbieter in diesem Arbeitsbereich oder darüber stellt sie bereit",
+		noModelsHere: "Hier gibt es keine Modelle: Ein Modellanbieter an diesem Ort oder darüber stellt sie bereit.",
+		addProvider: "Modellanbieter hinzufügen",
+		noModelsNotice: (noProviders: string) =>
+			`${noProviders}. Nachrichten erhalten keine Antwort, bis ein Anbieter Modelle bereitstellt.`,
+		modelGone: (model: string) =>
+			`${model} wird hier nicht mehr angeboten: Nachrichten erhalten keine Antwort, bis ein anderes Modell ausgewählt ist.`,
+		thinkingLevel: "Denkstufe",
+		thinking: "Denken",
+		pickedModel: (name: string, provider: string) => `Modell: ${name} (${provider})`,
+		pickedLevel: (level: string) => `Denkstufe: ${level}`,
+		modelsTitle: "Modelle",
+		modelMention: "Modell",
+		thinkingTitle: "Denkstufen",
+		thinkingMention: "Denkstufe",
+		noAttempt:
+			"Dieser Versuch, dich anzumelden, gehört dir nicht, wurde bereits verwendet oder ist abgelaufen. Melde dich erneut an.",
+		notInSession: "Du hast keinen Zugriff auf diese Sitzung.",
+		modelsUnavailable: "Die Modelle hier sind dir nicht freigegeben.",
+		notPresent: "Du bist nicht in diesem Arbeitsbereich.",
+		notOffered: "Dieses Modell wird hier nicht angeboten.",
+		signInFirst: "Melde dich erneut bei diesem Anbieter an.",
+		providersLine: "Die Modellanbieter, bei denen sich die Sitzungen hier für Modelle anmelden.",
+	} satisfies Partial<MessagesOf<typeof messages>>,
+} satisfies Translation;

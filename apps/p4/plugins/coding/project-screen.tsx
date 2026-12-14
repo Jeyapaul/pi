@@ -1,0 +1,16 @@
+// The project kind's own view (`ProjectView`, target §20): the start composer at the project.
+// Drawn alone where no app draws the project, or hosted by the coding app under its header. Its host holds the
+// project; the composer draws only once the project is held.
+
+import type { WorkspaceViewProps } from "@earendil-works/p4/v1/web";
+import styles from "./coding.module.css";
+import { StartComposer } from "./contract.web.ts";
+
+/** The view of project `workspace`. */
+export function ProjectScreen({ workspace }: WorkspaceViewProps) {
+	return (
+		<div className={styles.screen} data-coding-project={workspace}>
+			<StartComposer place={workspace} />
+		</div>
+	);
+}
